@@ -1,0 +1,211 @@
+diff --git a/src/colmap/controllers/incremental_pipeline.cc b/src/colmap/controllers/incremental_pipeline.cc
+index 2d65d080..f1a36505 100644
+--- a/src/colmap/controllers/incremental_pipeline.cc
++++ b/src/colmap/controllers/incremental_pipeline.cc
+@@ -52,9 +52,9 @@ void ExtractColors(const std::string& image_path,
+                    const image_t image_id,
+                    Reconstruction& reconstruction) {
+   if (!reconstruction.ExtractColorsForImage(image_id, image_path)) {
+-    LOG(WARNING) << StringPrintf("Could not read image %s at path %s.",
+-                                 reconstruction.Image(image_id).Name().c_str(),
+-                                 image_path.c_str());
++    // LOG(WARNING) << StringPrintf("Could not read image %s at path %s.",
++    //                              reconstruction.Image(image_id).Name().c_str(),
++    //                              image_path.c_str());
+   }
+ }
+ 
+diff --git a/src/colmap/estimators/alignment.cc b/src/colmap/estimators/alignment.cc
+index ba0a53c7..119f3852 100644
+--- a/src/colmap/estimators/alignment.cc
++++ b/src/colmap/estimators/alignment.cc
+@@ -431,6 +431,8 @@ bool AlignReconstructionsViaPoints(const Reconstruction& src_reconstruction,
+   return report.success;
+ }
+ 
++
++
+ bool MergeReconstructions(const double max_reproj_error,
+                           const Reconstruction& src_reconstruction,
+                           Reconstruction& tgt_reconstruction) {
+@@ -515,4 +517,79 @@ bool MergeReconstructions(const double max_reproj_error,
+   return true;
+ }
+ 
++bool MergeReconstructions(const Sim3d tgt_from_src,
++                          const Reconstruction& src_reconstruction,
++                          Reconstruction& tgt_reconstruction) {
++  // Find common and missing images in the two reconstructions.
++  std::unordered_set<image_t> common_image_ids;
++  common_image_ids.reserve(src_reconstruction.NumRegImages());
++  std::unordered_set<image_t> missing_image_ids;
++  missing_image_ids.reserve(src_reconstruction.NumRegImages());
++  for (const auto& image_id : src_reconstruction.RegImageIds()) {
++    if (tgt_reconstruction.ExistsImage(image_id)) {
++      common_image_ids.insert(image_id);
++    } else {
++      missing_image_ids.insert(image_id);
++    }
++  }
++
++  // Register the missing images in this src_reconstruction.
++  for (const auto image_id : missing_image_ids) {
++    auto src_image = src_reconstruction.Image(image_id);
++    src_image.ResetCameraPtr();
++    src_image.SetCamFromWorld(
++        TransformCameraWorld(tgt_from_src, src_image.CamFromWorld()));
++    if (!tgt_reconstruction.ExistsCamera(src_image.CameraId())) {
++      tgt_reconstruction.AddCamera(
++          src_reconstruction.Camera(src_image.CameraId()));
++    }
++    tgt_reconstruction.AddImage(src_image);
++    tgt_reconstruction.RegisterImage(image_id);
++  }
++
++  // Merge the two point clouds using the following two rules:
++  //    - copy points to this src_reconstruction with non-conflicting tracks,
++  //      i.e. points that do not have an already triangulated observation
++  //      in this src_reconstruction.
++  //    - merge tracks that are unambiguous, i.e. only merge points in the two
++  //      reconstructions if they have a one-to-one mapping.
++  // Note that in both cases no cheirality or reprojection test is performed.
++
++  for (const auto& point3D : src_reconstruction.Points3D()) {
++    Track new_track;
++    Track old_track;
++    std::unordered_set<point3D_t> old_point3D_ids;
++    for (const auto& track_el : point3D.second.track.Elements()) {
++      if (common_image_ids.count(track_el.image_id) > 0) {
++        const auto& point2D = tgt_reconstruction.Image(track_el.image_id)
++                                  .Point2D(track_el.point2D_idx);
++        if (point2D.HasPoint3D()) {
++          old_track.AddElement(track_el);
++          old_point3D_ids.insert(point2D.point3D_id);
++        } else {
++          new_track.AddElement(track_el);
++        }
++      } else if (missing_image_ids.count(track_el.image_id) > 0) {
++        tgt_reconstruction.Image(track_el.image_id)
++            .ResetPoint3DForPoint2D(track_el.point2D_idx);
++        new_track.AddElement(track_el);
++      }
++    }
++
++    const bool create_new_point = new_track.Length() >= 2;
++    const bool merge_new_and_old_point =
++        (new_track.Length() + old_track.Length()) >= 2 &&
++        old_point3D_ids.size() == 1;
++    if (create_new_point || merge_new_and_old_point) {
++      const Eigen::Vector3d xyz = tgt_from_src * point3D.second.xyz;
++      const auto point3D_id =
++          tgt_reconstruction.AddPoint3D(xyz, new_track, point3D.second.color);
++      if (old_point3D_ids.size() == 1) {
++        tgt_reconstruction.MergePoints3D(point3D_id, *old_point3D_ids.begin());
++      }
++    }
++  }
++  return true;
++}
++
+ }  // namespace colmap
+diff --git a/src/colmap/estimators/alignment.h b/src/colmap/estimators/alignment.h
+index 1e28a946..2faa8ece 100644
+--- a/src/colmap/estimators/alignment.h
++++ b/src/colmap/estimators/alignment.h
+@@ -100,5 +100,7 @@ std::vector<ImageAlignmentError> ComputeImageAlignmentError(
+ bool MergeReconstructions(double max_reproj_error,
+                           const Reconstruction& src_reconstruction,
+                           Reconstruction& tgt_reconstruction);
+-
++bool MergeReconstructions(const Sim3d tgt_from_src,
++                          const Reconstruction& src_reconstruction,
++                          Reconstruction& tgt_reconstruction);
+ }  // namespace colmap
+diff --git a/src/colmap/math/graph_cut.cc b/src/colmap/math/graph_cut.cc
+index e2dce560..eb76e49b 100644
+--- a/src/colmap/math/graph_cut.cc
++++ b/src/colmap/math/graph_cut.cc
+@@ -190,6 +190,7 @@ std::unordered_map<int, int> ComputeNormalizedMinGraphCut(
+   idx_t nparts = num_parts;
+ 
+   idx_t metisOptions[METIS_NOPTIONS];
++  metisOptions[METIS_OPTION_CONTIG] = 1; // Enforce contiguous partitions
+   METIS_SetDefaultOptions(metisOptions);
+ 
+   std::vector<idx_t> cut_labels(graph.nvtxs, -1);
+diff --git a/src/colmap/scene/database.cc b/src/colmap/scene/database.cc
+index 063e0a63..d432c2d3 100644
+--- a/src/colmap/scene/database.cc
++++ b/src/colmap/scene/database.cc
+@@ -445,6 +445,13 @@ std::vector<Image> Database::ReadAllImages() const {
+ }
+ 
+ PosePrior Database::ReadPosePrior(const image_t image_id) const {
++  // If the database does not contain the pose_priors table, return an
++  // invalid/default PosePrior instead of attempting to execute the prepared
++  // statement which would result in an SQLite error.
++  if (!ExistsTable("pose_priors")) {
++    return PosePrior();
++  }
++
+   SQLITE3_CALL(sqlite3_bind_int64(sql_stmt_read_pose_prior_, 1, image_id));
+   PosePrior prior;
+   const int rc = SQLITE3_CALL(sqlite3_step(sql_stmt_read_pose_prior_));
+diff --git a/src/colmap/scene/reconstruction.cc b/src/colmap/scene/reconstruction.cc
+index f1417bf8..1b19c7f6 100644
+--- a/src/colmap/scene/reconstruction.cc
++++ b/src/colmap/scene/reconstruction.cc
+@@ -691,10 +691,10 @@ void Reconstruction::ExtractColorsForAllImages(const std::string& path) {
+ 
+     Bitmap bitmap;
+     if (!bitmap.Read(image_path)) {
+-      LOG(WARNING) << StringPrintf("Could not read image %s at path %s.",
+-                                   image.Name().c_str(),
+-                                   image_path.c_str())
+-                   << std::endl;
++      // LOG(WARNING) << StringPrintf("Could not read image %s at path %s.",
++      //                              image.Name().c_str(),
++      //                              image_path.c_str())
++      //              << std::endl;
+       continue;
+     }
+ 
+diff --git a/src/colmap/sfm/observation_manager.cc b/src/colmap/sfm/observation_manager.cc
+index 04aab219..4c150ba3 100644
+--- a/src/colmap/sfm/observation_manager.cc
++++ b/src/colmap/sfm/observation_manager.cc
+@@ -50,6 +50,19 @@ bool MergeAndFilterReconstructions(const double max_reproj_error,
+   return true;
+ }
+ 
++bool MergeAndFilterReconstructions(const Sim3d tgt_from_src,
++                                   const Reconstruction& src_reconstruction,
++                                   Reconstruction& tgt_reconstruction) {
++  if (!MergeReconstructions(
++          tgt_from_src, src_reconstruction, tgt_reconstruction)) {
++    return false;
++  }
++  // ObservationManager(tgt_reconstruction)
++  //     .FilterAllPoints3D(16.0, /*min_tri_angle=*/0);
++  return true;
++}
++
++
+ const int ObservationManager::kNumPoint3DVisibilityPyramidLevels = 6;
+ 
+ ObservationManager::ObservationManager(
+diff --git a/src/colmap/sfm/observation_manager.h b/src/colmap/sfm/observation_manager.h
+index c035909b..baa4d960 100644
+--- a/src/colmap/sfm/observation_manager.h
++++ b/src/colmap/sfm/observation_manager.h
+@@ -40,7 +40,9 @@ namespace colmap {
+ bool MergeAndFilterReconstructions(double max_reproj_error,
+                                    const Reconstruction& src_reconstruction,
+                                    Reconstruction& tgt_reconstruction);
+-
++bool MergeAndFilterReconstructions(const Sim3d tgt_from_src,
++                                   const Reconstruction& src_reconstruction,
++                                   Reconstruction& tgt_reconstruction);
+ class ObservationManager {
+  public:
+   struct ImagePairStat {
