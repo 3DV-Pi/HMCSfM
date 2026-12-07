@@ -1,6 +1,6 @@
-# HMCSfM: Multi-Camera Structure-from-Motion Revisited
+# Multi-Camera Structure-from-Motion Revisited
 
-HMCSfM reconstructs sequential images captured by camera rigs. It takes a COLMAP feature and match database and produces a COLMAP-compatible sparse model. The hierarchical mode partitions the input into overlapping clusters, reconstructs them, and merges their models.
+HMCSfM is the implementation of our paper, “Multi-Camera Structure-from-Motion Revisited,” for reconstructing 3D scenes from image sequences captured by camera rigs. It takes a COLMAP database containing image features and matches as input and outputs a COLMAP-compatible sparse reconstruction. In hierarchical mode, it partitions the input into overlapping clusters, reconstructs each cluster independently, and merges the resulting models.
 
 If you use HMCSfM in your work, please cite:
 
